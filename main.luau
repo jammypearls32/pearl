@@ -2161,6 +2161,7 @@ function Window:SetVisible(value)
     self:SyncWorldMenuVisibility()
     if self.SyncESPVisibility then self:SyncESPVisibility() end
     if not value then self:SyncMenuEffects() end
+    if self.SyncMusic then self:SyncMusic() end
     self.VisibilityToken += 1
 
     local token = self.VisibilityToken
@@ -2175,6 +2176,7 @@ function Window:SetVisible(value)
         self.Main.Visible = true
         self:SyncMenuEffects()
 
+        if self.SyncMusic then self:SyncMusic() end
 
         if not self.WorldMenu then
             Tween(self.ScreenFade, {GroupTransparency = 0}, 0.18)
@@ -2222,6 +2224,7 @@ function Window:Cleanup()
     self.Destroyed = true
     self:DisposeWorldMenu(false)
 
+    if self.DisposeMusic then self:DisposeMusic() end
     self:StopMenuEffects()
     self.MenuEffects = nil
     self.Pointer = nil
@@ -2289,6 +2292,7 @@ function Window:SetSize(width, height)
     end
 
     self:RefreshLayout()
+    if self.LayoutMusic then self:LayoutMusic() end
 end
 
 function Window:SetPosition(x, y)
@@ -3445,6 +3449,7 @@ function Library:CreateWindow(options)
         self:SyncWorldMenuVisibility()
         self:SyncMenuEffects()
 
+        if self.SyncMusic then self:SyncMusic() end
     end
     self:Connect(gui:GetPropertyChangedSignal("Enabled"), SyncDecorations)
     self:Connect(main:GetPropertyChangedSignal("Visible"), SyncDecorations)
@@ -5333,13 +5338,38 @@ local ESP
 local lastError
 for attempt = 1, 3 do
     local ok, result = pcall(function()
-        local source = game:HttpGet(
-            "https://github.com/jammypearls32/pearl/blob/main/esp.luau"
-                .. "?v=" .. HttpService:GenerateGUID(false), true)
-        assert(type(source)=="string" and #source>0, "Empty ESP source")
-        local chunk, reason = loadstring(source)
-        assert(chunk, reason)
-        local module = chunk()
+        local urls = {
+            "https://raw.githubusercontent.com/muhammedeurdkeem-stack/femutility/main/esp.luau",
+            "https://cdn.jsdelivr.net/gh/muhammedeurdkeem-stack/femutility@main/esp.luau"
+        }
+        local module, lastModuleError
+        for _, baseUrl in ipairs(urls) do
+            local sourceUrl = baseUrl .. "?v=" .. HttpService:GenerateGUID(false)
+            local fetched, source = pcall(game.HttpGet, game, sourceUrl, true)
+            if fetched and type(source)=="string" and #source>0 then
+                local prefix = source:sub(1, 512):lower()
+                if prefix:find("<!doctype html", 1, true)
+                    or prefix:find("<html", 1, true)
+                    or prefix:find("<head", 1, true) then
+                    lastModuleError = "ESP download returned HTML from " .. baseUrl
+                else
+                    local chunk, compileError = loadstring(source)
+                    if chunk then
+                        local okModule, loadedModule = pcall(chunk)
+                        if okModule and type(loadedModule)=="table" then
+                            module = loadedModule
+                            break
+                        end
+                        lastModuleError = tostring(loadedModule)
+                    else
+                        lastModuleError = tostring(compileError)
+                    end
+                end
+            else
+                lastModuleError = tostring(source)
+            end
+        end
+        assert(module, "ESP download/compile failed: " .. tostring(lastModuleError))
         assert(type(module)=="table" and type(module.Config)=="table"
             and type(module.Set)=="function" and type(module.Start)=="function"
             and type(module.Destroy)=="function" and type(module.SetMenuOpen)=="function"
@@ -8148,6 +8178,1158 @@ Management:AddButton({
         UI:Destroy()
     end
 })
+
+do
+    local music = Settings:CreateSection("Now playing", "Left")
+    local enabled, username = false, ""
+    -- SoundCloud username mode deliberately displays a published track, not live playback.
+    local musicSource, soundcloudUsername, soundcloudTrackURL = "Last.fm", "", ""
+    local soundcloudNextRequest, soundcloudProfile = 0, nil
+    local providers = {
+        {Base="https://lastfm-last-played.biancarosa.com.br/", Suffix="/latest-song", Interval=5},
+        {Base="https://lastfm-worker.contact-surfscape.workers.dev/?user=", Suffix="", Interval=100},
+    }
+    local nextRequest = {0,0}
+    local lastSuccess = nil
+    local manualRefresh = false
+    local worker, generation, dead = nil, 0, false
+    local artURL, artPath = nil, nil
+    local artTrack, artRetryAt = nil, 0
+    local artWorker, artRevision = nil, 0
+    local artProviderNext = {}
+    local artSearchCache = {}
+    local artSearchCount = 0
+    local diskArtCount = 0
+    local diskArtPaths = {}
+    local playing = false
+    local metadataCache, metadataCacheCount, metadataPending = {}, 0, {}
+    -- Lyrics lookup is opt-in. Keep the Last.fm track as the source of truth.
+    -- Genius returns song metadata/link, not reusable lyric text; LRCLIB supplies text.
+    local lyricsEnabled, lyricsRevision = false, 0
+    local lyricsKey, lyricsTrack, lyricsWorker = nil, nil, nil
+    local lyricsText, lyricsState, lyricsGeniusURL, lyricsSoundCloudURL = "", "No lyrics loaded", nil, nil
+    local lyricsCache, lyricsCacheCount = {}, 0
+    local lastTrack, lyricsNextRequestAt = nil, 0
+    local function hasMusicIdentity()
+        return musicSource=="SoundCloud" and (soundcloudUsername~="" or soundcloudTrackURL~="")
+            or musicSource=="Last.fm" and username~=""
+    end
+    local function showUnconfiguredMusic()
+        return musicSource=="SoundCloud" and soundcloudUsername=="" and soundcloudTrackURL==""
+            or musicSource=="Last.fm" and username==""
+    end
+    local updateLyrics
+    local floatingPosition
+    local drag
+    local function stopDrag()
+        drag=nil
+    end
+    local card = Frame(UI.Gui, UDim2.fromOffset(292,66), UDim2.fromOffset(0,0), Theme.Section)
+    card.Visible = false
+    card.Name = "NowPlayingCard"
+    card.ZIndex = 200
+    card.Active = false
+    card.BackgroundTransparency = 0
+    Round(card,8)
+    local bottomLine = Frame(card, UDim2.new(1,-16,0,1), UDim2.new(0,8,1,-5), Color3.new(1,1,1))
+    bottomLine.Active=false
+    bottomLine.Interactable=false
+    bottomLine.ZIndex=6
+    local bottomGradient = New("UIGradient",bottomLine,{Rotation=0,Offset=Vector2.new(-1,0)})
+    local bottomTween
+    UI:BindAccent(function(color)
+        local black=Color3.fromRGB(8,8,10)
+        bottomGradient.Color=ColorSequence.new({
+            ColorSequenceKeypoint.new(0,black),
+            ColorSequenceKeypoint.new(0.28,black),
+            ColorSequenceKeypoint.new(0.44,black:Lerp(color,0.35)),
+            ColorSequenceKeypoint.new(0.50,color),
+            ColorSequenceKeypoint.new(0.56,black:Lerp(color,0.35)),
+            ColorSequenceKeypoint.new(0.72,black),
+            ColorSequenceKeypoint.new(1,black)
+        })
+    end)
+    local function syncBottomLine(show)
+        if show and not bottomTween then
+            bottomGradient.Offset=Vector2.new(-1,0)
+            bottomTween=TweenService:Create(bottomGradient,TweenInfo.new(3.8,Enum.EasingStyle.Linear,Enum.EasingDirection.InOut,-1),{Offset=Vector2.new(1,0)})
+            bottomTween:Play()
+        elseif not show and bottomTween then
+            bottomTween:Cancel()
+            bottomTween=nil
+        end
+    end
+    UI.MusicCard = card
+    local shade = New("UIGradient", card, {Rotation=12})
+    UI:BindAccent(function(color)
+        shade.Color = ColorSequence.new(Color3.new(1,1,1), color:Lerp(Color3.new(1,1,1),0.78))
+    end)
+    local album = New("ImageLabel",card,{
+        Position=UDim2.fromOffset(8,8), Size=UDim2.fromOffset(50,50),
+        BackgroundColor3=Theme.Control, BorderSizePixel=0,
+        ScaleType=Enum.ScaleType.Crop, Image=""
+    })
+    Round(album,6)
+    local placeholder = Text(album,"♫",22,Theme.Muted)
+    placeholder.TextXAlignment = Enum.TextXAlignment.Center
+    local heading = Text(card,"Now playing",10,Theme.Muted,Enum.FontWeight.Medium)
+    heading.Position=UDim2.fromOffset(68,5)
+    heading.Size=UDim2.new(1,-76,0,14)
+    local title = Text(card,"Nothing playing",13,Theme.Text,Enum.FontWeight.SemiBold)
+    title.Position=UDim2.fromOffset(68,19)
+    title.Size=UDim2.new(1,-76,0,21)
+    title.RichText=false
+    local artist = Text(card,"",11,Theme.Secondary)
+    artist.Position=UDim2.fromOffset(68,40)
+    artist.Size=UDim2.new(1,-76,0,17)
+    artist.RichText=false
+    local dragArea=New("TextButton",card,{
+        Name="FloatingDragArea",Size=UDim2.fromScale(1,1),Position=UDim2.fromOffset(0,0),
+        Text="",BackgroundTransparency=1,BorderSizePixel=0,AutoButtonColor=false,
+        Active=true,Selectable=false,Modal=false,ZIndex=10,Visible=false
+    })
+    -- Companion lyrics panel floats immediately above/below the existing miniplayer.
+    -- It does not change the miniplayer size or steal its drag surface.
+    local lyricsCard=Frame(UI.Gui, UDim2.fromOffset(292,212), UDim2.fromOffset(0,0), Theme.Section)
+    lyricsCard.Name="NowPlayingLyricsCard"
+    lyricsCard.ZIndex=200
+    lyricsCard.Visible=false
+    lyricsCard.Active=false
+    Round(lyricsCard,8)
+    Stroke(lyricsCard,Theme.Border)
+    local lyricsHeading=Text(lyricsCard,"LYRICS",11,Theme.Text,Enum.FontWeight.SemiBold)
+    lyricsHeading.Position=UDim2.fromOffset(12,8)
+    lyricsHeading.Size=UDim2.new(1,-155,0,18)
+    local lyricsStatus=Text(lyricsCard,"No lyrics loaded",10,Theme.Muted)
+    lyricsStatus.Position=UDim2.fromOffset(12,28)
+    lyricsStatus.Size=UDim2.new(1,-24,0,18)
+    lyricsStatus.TextTruncate=Enum.TextTruncate.AtEnd
+    local geniusLink=Button(lyricsCard,"GENIUS")
+    geniusLink.Position=UDim2.new(1,-111,0,8)
+    geniusLink.Size=UDim2.fromOffset(62,20)
+    geniusLink.TextSize=10
+    Round(geniusLink,4)
+    local cloudLink=Button(lyricsCard,"SC")
+    cloudLink.Position=UDim2.new(1,-43,0,8)
+    cloudLink.Size=UDim2.fromOffset(31,20)
+    cloudLink.TextSize=10
+    Round(cloudLink,4)
+    local lyricsScroll=New("ScrollingFrame",lyricsCard,{
+        Name="LyricsScroll",Position=UDim2.fromOffset(12,52),
+        Size=UDim2.new(1,-23,1,-62),BackgroundTransparency=1,BorderSizePixel=0,
+        CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        ScrollingDirection=Enum.ScrollingDirection.Y,ScrollBarThickness=3,
+        ScrollBarImageColor3=Theme.Muted,ScrollingEnabled=true
+    })
+    local lyricsBody=Text(lyricsScroll,"Turn on Lyrics overlay to load words for the current song.",12,Theme.Secondary)
+    lyricsBody.Size=UDim2.new(1,-9,0,0)
+    lyricsBody.AutomaticSize=Enum.AutomaticSize.Y
+    lyricsBody.TextWrapped=true
+    lyricsBody.TextTruncate=Enum.TextTruncate.None
+    lyricsBody.TextYAlignment=Enum.TextYAlignment.Top
+    local lyricsMiniButton=Button(card,"LYRICS")
+    lyricsMiniButton.Name="ToggleLyrics"
+    lyricsMiniButton.Position=UDim2.new(1,-51,0,4)
+    lyricsMiniButton.Size=UDim2.fromOffset(43,16)
+    lyricsMiniButton.TextSize=9
+    lyricsMiniButton.TextXAlignment=Enum.TextXAlignment.Center
+    lyricsMiniButton.BackgroundTransparency=1
+    lyricsMiniButton.ZIndex=11 -- above the drag surface
+    heading.Size=UDim2.new(1,-126,0,14)
+    UI:BindAccent(function(color)
+        geniusLink.TextColor3=color
+        cloudLink.TextColor3=color
+        if lyricsEnabled then lyricsMiniButton.TextColor3=color else lyricsMiniButton.TextColor3=Theme.Muted end
+    end)
+    local function paintLyricsState(message,text)
+        lyricsState=message
+        lyricsText=text or ""
+        lyricsStatus.Text=message
+        lyricsBody.Text=lyricsText~="" and lyricsText or message
+        lyricsScroll.CanvasPosition=Vector2.zero
+    end
+    local function resetLyrics(message)
+        lyricsRevision += 1
+        lyricsKey=nil
+        lyricsTrack=nil
+        lyricsGeniusURL=nil
+        lyricsSoundCloudURL=nil
+        lyricsWorker=nil
+        paintLyricsState(message or "No lyrics loaded","")
+    end
+    local function copyMusicLink(url,label)
+        if type(url)~="string" or not url:match("^https://") then return end
+        local clip=type(setclipboard)=="function" and setclipboard or nil
+        local success=clip and pcall(clip,url)
+        if success then
+            UI:Notify("Music",label.." link copied to clipboard",3)
+        else
+            warn("[FEMUTILITY music] "..label..": "..url)
+            UI:Notify("Music","Clipboard unavailable; link printed to console",4)
+        end
+    end
+    UI:Connect(geniusLink.Activated,function()
+        if lyricsGeniusURL then copyMusicLink(lyricsGeniusURL,"Genius") end
+    end)
+    UI:Connect(cloudLink.Activated,function()
+        if lyricsSoundCloudURL then copyMusicLink(lyricsSoundCloudURL,"SoundCloud") end
+    end)
+    UI:Connect(lyricsMiniButton.Activated,function()
+        UI:SetFlag("MusicLyricsEnabled",not lyricsEnabled)
+    end)
+    local function setPlaying(isPlaying)
+        playing = isPlaying == true
+        UI:LayoutMusic()
+    end
+    local function setText(object, value)
+        local plain=tostring(value or "")
+        if object.Text ~= plain then object.Text = plain end
+    end
+    local function getFloatingSize()
+        local viewport=UI.Gui.AbsoluteSize
+        if viewport.X<=0 or viewport.Y<=0 then viewport=UI:GetViewport() end
+        return viewport,math.max(1,math.min(292,viewport.X-16)),math.min(66,viewport.Y)
+    end
+    local function clampPosition(position,viewport,width,height)
+        return Vector2.new(
+            math.round(math.clamp(position.X,0,math.max(0,viewport.X-width))),
+            math.round(math.clamp(position.Y,0,math.max(0,viewport.Y-height)))
+        )
+    end
+    local function pointerPosition(input,isTouch)
+        if isTouch then return GetPointer(input) end
+        return UIS:GetMouseLocation()
+    end
+    local function canDrag()
+        return not dead and not UI.Destroyed and not UI.Visible and enabled and (playing or musicSource=="SoundCloud" or showUnconfiguredMusic())
+            and UI.Gui.Enabled and UI.Gui.Parent~=nil and card.Visible and card.Parent==UI.Gui
+    end
+    function UI:LayoutMusic()
+        if dead then return end
+        local show = enabled and (playing or musicSource=="SoundCloud" or showUnconfiguredMusic()) and not self.Visible and self.Gui.Enabled and self.Gui.Parent ~= nil
+        if not show then stopDrag() end
+        local viewport,width,height=getFloatingSize()
+        local initial=floatingPosition or Vector2.new(
+            (viewport.X-width)/2,
+            viewport.Y-height-12
+        )
+        local pos=clampPosition(initial,viewport,width,height)
+        if show or floatingPosition then floatingPosition=pos end
+        local size=UDim2.fromOffset(width,height)
+        local position=UDim2.fromOffset(pos.X,pos.Y)
+        if drag and (drag.viewport~=viewport or drag.width~=width or drag.height~=height) then stopDrag() end
+        if card.Size~=size then card.Size=size end
+        if card.Position~=position then card.Position=position end
+        if card.Active~=show then card.Active=show end
+        if dragArea.Visible~=show then dragArea.Visible=show end
+        if card.Visible~=show then card.Visible=show end
+        local showLyrics=show and playing and lyricsEnabled and viewport.Y>=136
+        if lyricsCard.Visible~=showLyrics then lyricsCard.Visible=showLyrics end
+        if showLyrics then
+            local gap=7
+            local panelHeight=math.min(212,math.max(60,viewport.Y-height-gap-8))
+            local spaceAbove=pos.Y-gap
+            local spaceBelow=viewport.Y-(pos.Y+height)-gap
+            local above=(spaceAbove>=panelHeight) or (spaceAbove>=spaceBelow)
+            local lyricsY=above and (pos.Y-panelHeight-gap) or (pos.Y+height+gap)
+            lyricsY=math.clamp(lyricsY,0,math.max(0,viewport.Y-panelHeight))
+            lyricsCard.Size=UDim2.fromOffset(width,panelHeight)
+            lyricsCard.Position=UDim2.fromOffset(pos.X,math.floor(lyricsY))
+        end
+        syncBottomLine(show)
+    end
+    UI:Connect(dragArea.InputBegan,function(input)
+        if drag or not IsPointer(input) or not canDrag() then return end
+        local touch=input.UserInputType==Enum.UserInputType.Touch
+        local viewport,width,height=getFloatingSize()
+        drag={input=input,touch=touch,origin=pointerPosition(input,touch),
+            start=Vector2.new(card.Position.X.Offset,card.Position.Y.Offset),
+            viewport=viewport,width=width,height=height,moved=false}
+    end)
+    UI:Connect(UIS.InputChanged,function(input)
+        local current=drag
+        if not current then return end
+        if not canDrag() then stopDrag(); return end
+        if current.touch then
+            if input~=current.input then return end
+        elseif input.UserInputType~=Enum.UserInputType.MouseMovement then
+            return
+        elseif not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+            stopDrag(); return
+        end
+        local viewport,width,height=getFloatingSize()
+        if current.viewport~=viewport or current.width~=width or current.height~=height then
+            stopDrag(); UI:LayoutMusic(); return
+        end
+        local delta=pointerPosition(input,current.touch)-current.origin
+        if not current.moved then
+            if delta.X*delta.X+delta.Y*delta.Y<16 then return end
+            current.moved=true
+        end
+        local pos=clampPosition(current.start+delta,viewport,width,height)
+        floatingPosition=pos
+        local nextPosition=UDim2.fromOffset(pos.X,pos.Y)
+        if card.Position~=nextPosition then card.Position=nextPosition end
+        UI:LayoutMusic() -- keep the lyrics panel attached during a drag
+    end)
+    UI:Connect(UIS.InputEnded,function(input)
+        local current=drag
+        if current and (input==current.input or (not current.touch and input.UserInputType==Enum.UserInputType.MouseButton1)) then
+            stopDrag()
+        end
+    end)
+    UI:Connect(UIS.WindowFocusReleased,stopDrag)
+    UI:Connect(UI.Gui:GetPropertyChangedSignal("AbsoluteSize"),function()
+        stopDrag()
+        UI:LayoutMusic()
+    end)
+    local function invalidateArt()
+        artRevision += 1
+        artWorker=nil
+    end
+    local function removeArt()
+        invalidateArt()
+        album.Image=""
+        placeholder.Visible=true
+        artURL=nil
+        artTrack=nil
+        artRetryAt=0
+        if artPath and type(delfile)=="function" then pcall(delfile,artPath) end
+        artPath=nil
+    end
+    local function stop()
+        invalidateArt()
+        artRetryAt=0
+        generation += 1
+        local old=worker
+        worker=nil
+        if old and old~=coroutine.running() and coroutine.status(old)~="dead" then pcall(task.cancel,old) end
+    end
+    local function active(token)
+        return not dead and generation==token and enabled and UI.Gui.Enabled and UI.Gui.Parent~=nil
+            and hasMusicIdentity()
+    end
+    local function currentArt(token,revision)
+        return active(token) and revision==artRevision
+    end
+    local function cleanArtwork(url)
+        if type(url)~="string" or #url>2048 then return nil end
+        url=url:match("^%s*(.-)%s*$") or ""
+        url=url:gsub("^http://","https://")
+        if url:sub(1,2)=="//" then url="https:"..url end
+        local host=url:match("^https://([%w%.%-]+)/")
+        if not host then return nil end
+        host=host:lower()
+        if url:lower():find("2a96cbd8b46e442fc41c2b86b821562f",1,true) then return nil end
+        if host=="lastfm.freetls.fastly.net" or host=="lastfm-img2.akamaized.net"
+            or host=="lastfm-img2-ak.akamaized.net" or host:match("^is%d+%-ssl%.mzstatic%.com$")
+            or host:match("^a%d+%.itunes%.apple%.com$") or host=="coverartarchive.org"
+            or host:match("^i%d+%.sndcdn%.com$") or host=="i.scdn.co"
+            or host:match("^cdn%-images%.dzcdn%.net$") or host=="e-cdns-images.dzcdn.net"
+            or host:match("^cdn%-images%-%d+%.dzcdn%.net$") then
+            return url
+        end
+        return nil
+    end
+    local function getBody(url,headers,maxBytes)
+        local requester=type(request)=="function" and request or (type(http_request)=="function" and http_request or nil)
+        if not requester and type(syn)=="table" and type(syn.request)=="function" then requester=syn.request end
+        if requester then
+            local ok,response=pcall(requester,{Url=url,Method="GET",Headers=headers or {}})
+            if ok and type(response)=="table" then
+                local code=tonumber(response.StatusCode or response.Status)
+                if response.Success==false or (code and (code<200 or code>=300)) then return nil end
+                local body=response.Body
+                if type(body)=="string" and #body<=maxBytes then return body end
+            end
+        end
+        if headers then return nil end
+        local ok,body=pcall(function() return game:HttpGet(url) end)
+        if ok and type(body)=="string" and #body<=maxBytes then return body end
+    end
+    local function loadArt(url,token,revision)
+        url=cleanArtwork(url)
+        if not url or not currentArt(token,revision) then return false end
+        if url==artURL and album.Image~="" then return true end
+        local register=type(getcustomasset)=="function" and getcustomasset or (type(getsynasset)=="function" and getsynasset or nil)
+        if not register or type(writefile)~="function" then return false end
+        local path=diskArtPaths[url]
+        local asset
+        if path then
+            local loaded,value=pcall(register,path)
+            if loaded and type(value)=="string" and value~="" then asset=value
+            else diskArtPaths[url]=nil; path=nil end
+        end
+        if not asset then
+            local body=getBody(url,nil,2*1024*1024)
+            if not currentArt(token,revision) or not body then return false end
+            local suffix
+            if body:sub(1,8)=="\137PNG\r\n\26\n" then suffix=".png"
+            elseif body:sub(1,3)=="\255\216\255" then suffix=".jpg" end
+            if not suffix then return false end
+            if type(delfile)~="function" and diskArtCount>=64 then return false end
+            path="interface_cover_"..HttpService:GenerateGUID(false)..suffix
+            if not pcall(writefile,path,body) then return false end
+            if type(delfile)~="function" then
+                diskArtCount += 1
+                diskArtPaths[url]=path
+            end
+            local loaded,value=pcall(register,path)
+            if loaded and type(value)=="string" and value~="" then asset=value end
+        end
+        if not asset or not currentArt(token,revision) then
+            if type(delfile)=="function" and path then pcall(delfile,path) end
+            return false
+        end
+        local failure=false
+        pcall(function()
+            game:GetService("ContentProvider"):PreloadAsync({asset},function(_,status)
+                if status==Enum.AssetFetchStatus.Failure or status==Enum.AssetFetchStatus.TimedOut then failure=true end
+            end)
+        end)
+        if failure or not currentArt(token,revision) then
+            if type(delfile)=="function" then pcall(delfile,path) end
+            return false
+        end
+        local previous=artPath
+        artURL=url; artPath=path; album.Image=asset; placeholder.Visible=false
+        if previous and previous~=path and type(delfile)=="function" then pcall(delfile,previous) end
+        return true
+    end
+    local function getText(value)
+        if type(value)=="table" then
+            value=(type(value["#text"])=="string" and value["#text"]~="") and value["#text"] or value.name
+        end
+        return type(value)=="string" and value or ""
+    end
+    local function showEmpty(state, message, detail)
+        lastTrack=nil
+        if lyricsKey then resetLyrics("Nothing playing") end
+        setPlaying(false)
+        setText(title,message)
+        setText(artist,detail or "")
+        removeArt()
+    end
+    local function isPlayingFlag(value)
+        return value==true or value=="true" or value==1 or value=="1"
+    end
+    local function getCovers(track)
+        local covers,seen={},{}
+        local function add(value,depth)
+            if #covers>=16 or depth>3 then return end
+            if type(value)=="table" then
+                for _,field in ipairs({"extralarge","large","medium","small","url","src","#text","cover","cover_big","cover_medium","artworkUrl100","artwork_url","thumbnail_url","image","images"}) do
+                    add(value[field],depth+1)
+                end
+                for i=math.min(#value,8),1,-1 do add(value[i],depth+1) end
+                return
+            end
+            local url=cleanArtwork(value)
+            if url and not seen[url] then seen[url]=true; covers[#covers+1]=url end
+        end
+        for _,field in ipairs({"albumCover","albumArt","albumArtwork","coverArt","coverUrl","cover","image","images","artwork","artworkUrl","artwork_url","thumbnail","thumbnail_url"}) do
+            add(track[field],0)
+        end
+        if type(track.album)=="table" then add(track.album,0) end
+        return covers
+    end
+    local function keyText(value)
+        return (tostring(value or ""):lower():gsub("%s+"," "):match("^%s*(.-)%s*$"))
+    end
+    local function albumKey(value)
+        return (keyText(value):gsub("%s+%-%s+single$",""):gsub("%s+%-%s+ep$",""))
+    end
+    local function mbid(value)
+        if type(value)~="string" or #value~=36 then return nil end
+        if value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then return value end
+    end
+    local function jsonLookup(source,url,interval,headers)
+        local shared=source=="appleSong" or source=="musicbrainz"
+        local now=os.clock()
+        if shared then
+            local cached=metadataCache[url]
+            if cached and cached.expires>now then return cached.data end
+            if metadataPending[url] then
+                local deadline=now+5
+                repeat task.wait(0.15) until not metadataPending[url] or os.clock()>=deadline or dead
+                cached=metadataCache[url]
+                if cached and cached.expires>os.clock() then return cached.data end
+                return nil
+            end
+        end
+        if dead or now<(artProviderNext[source] or 0) then return nil end
+        artProviderNext[source]=now+interval
+        if shared then metadataPending[url]=true end
+        local ok,data=pcall(function()
+            local body=getBody(url,headers,512*1024)
+            if body then return HttpService:JSONDecode(body) end
+        end)
+        if shared then metadataPending[url]=nil end
+        if ok and type(data)=="table" and not data.error then
+            if shared and not dead then
+                if metadataCacheCount>=24 then table.clear(metadataCache); metadataCacheCount=0 end
+                if not metadataCache[url] then metadataCacheCount+=1 end
+                metadataCache[url]={data=data,expires=os.clock()+300}
+            end
+            return data
+        end
+    end
+    local function appleCandidates(data,track,isAlbum)
+        local candidates={}
+        if type(data)~="table" or type(data.results)~="table" then return candidates end
+        for _,result in ipairs(data.results) do
+            if type(result)=="table" and keyText(result.artistName)==keyText(track.artist) then
+                local exactAlbum=track.album~="" and albumKey(result.collectionName)==albumKey(track.album)
+                local exactSong=keyText(result.trackName)==keyText(track.name)
+                if (isAlbum and exactAlbum) or (not isAlbum and exactSong) then
+                    local url=cleanArtwork(result.artworkUrl100) or cleanArtwork(result.artworkUrl60)
+                    if url then candidates[#candidates+1]={url=url,score=exactAlbum and 2 or 1} end
+                end
+            end
+        end
+        table.sort(candidates,function(a,b) return a.score>b.score end)
+        return candidates
+    end
+    local function recordingMatches(recording,track)
+        if type(recording)~="table" or keyText(recording.title)~=keyText(track.name) then return false end
+        local credit=recording["artist-credit"]
+        if type(credit)~="table" then return false end
+        local names={}
+        for _,entry in ipairs(credit) do
+            if type(entry)=="table" then
+                local name=getText(entry.name)
+                if name=="" then name=getText(entry.artist) end
+                names[#names+1]=name..getText(entry.joinphrase)
+            end
+        end
+        return keyText(table.concat(names))==keyText(track.artist)
+    end
+    local function releaseCandidates(data,track)
+        local candidates,seen={},{}
+        if type(data)~="table" or type(data.recordings)~="table" then return candidates end
+        for _,recording in ipairs(data.recordings) do
+            if recordingMatches(recording,track) and type(recording.releases)=="table" then
+                for _,release in ipairs(recording.releases) do
+                    if type(release)=="table" then
+                        local id=mbid(release.id)
+                        if id and not seen[id] then
+                            seen[id]=true
+                            local score=(track.album~="" and albumKey(release.title)==albumKey(track.album)) and 2 or 1
+                            candidates[#candidates+1]={url="https://coverartarchive.org/release/"..id.."/front-250",score=score}
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(candidates,function(a,b) return a.score>b.score end)
+        return candidates
+    end
+    local function saveArtResult(key,url)
+        if artSearchCount>=64 then table.clear(artSearchCache); artSearchCount=0 end
+        if not artSearchCache[key] then artSearchCount += 1 end
+        artSearchCache[key]={url=url,expires=os.clock()+(url and 3600 or 120)}
+    end
+    local function findArtwork(track,token,revision,key)
+        local tried={}
+        local attempts=0
+        local function attempt(url)
+            url=cleanArtwork(url)
+            if not url or tried[url] or attempts>=16 or not currentArt(token,revision) then return false end
+            tried[url]=true; attempts += 1
+            if loadArt(url,token,revision) then saveArtResult(key,url); return true end
+            return false
+        end
+        local function tryCandidates(candidates)
+            for i=1,math.min(#candidates,4) do
+                if attempt(candidates[i].url) then return true end
+                if not currentArt(token,revision) then break end
+            end
+            return false
+        end
+        for _,url in ipairs(track.covers) do if attempt(url) then return end end
+        if not currentArt(token,revision) then return end
+        local cached=artSearchCache[key]
+        if cached and cached.expires>os.clock() then
+            if not cached.url then return end
+            if attempt(cached.url) then return end
+        end
+        if track.releaseId and attempt("https://coverartarchive.org/release/"..track.releaseId.."/front-250") then return end
+        if track.sourceURL~="" and track.sourceURL:match("^https://soundcloud%.com/[%w_%-]+/[%w_%-]+$") then
+            local data=jsonLookup("soundcloud","https://soundcloud.com/oembed?format=json&url="..HttpService:UrlEncode(track.sourceURL),2)
+            if data and attempt(data.thumbnail_url) then return end
+        end
+        if track.artist=="" or not currentArt(token,revision) then return end
+        local data=jsonLookup("appleSong","https://itunes.apple.com/search?media=music&entity=song&limit=15&term="..HttpService:UrlEncode(track.artist.." "..track.name),3)
+        if tryCandidates(appleCandidates(data,track,false)) then return end
+        if not currentArt(token,revision) then return end
+        if track.album~="" then
+            data=jsonLookup("appleAlbum","https://itunes.apple.com/search?media=music&entity=album&limit=10&term="..HttpService:UrlEncode(track.artist.." "..track.album),3)
+            if tryCandidates(appleCandidates(data,track,true)) then return end
+        end
+        if not currentArt(token,revision) then return end
+        local function quote(value)
+            return '"'..value:gsub('\\','\\\\'):gsub('"','\\"')..'"'
+        end
+        local query="recording:"..quote(track.name).." AND artist:"..quote(track.artist)
+        data=jsonLookup("musicbrainz","https://musicbrainz.org/ws/2/recording/?fmt=json&limit=5&query="..HttpService:UrlEncode(query),2,
+            {["User-Agent"]="FemUtility-Music/1.0 (https://github.com/muhammedeurdkeem-stack/femutility)",Accept="application/json"})
+        if tryCandidates(releaseCandidates(data,track)) then return end
+        if currentArt(token,revision) then saveArtResult(key,nil) end
+    end
+    local function updateArt(track,token)
+        local key=track.artist.."\n"..track.name.."\n"..track.album
+        if artTrack~=key then
+            local same=false
+            for _,url in ipairs(track.covers) do if url==artURL then same=true; break end end
+            if not same then removeArt() else invalidateArt() end
+            artTrack=key
+            artRetryAt=0
+        end
+        if album.Image~="" or artWorker or os.clock()<artRetryAt then return end
+        artRetryAt=os.clock()+30
+        local revision=artRevision
+        artWorker=task.defer(function()
+            pcall(findArtwork,track,token,revision,key)
+            if artRevision==revision then artWorker=nil end
+        end)
+    end
+    local function normalizeOne(track)
+        if type(track)~="table" then return nil end
+        local name=getText(track.song)
+        if name=="" then name=getText(track.name) end
+        if name=="" then return nil end
+        local attr=track["@attr"]
+        local live=isPlayingFlag(track.nowPlaying) or isPlayingFlag(track.nowplaying)
+            or (type(attr)=="table" and isPlayingFlag(attr.nowplaying))
+        local artistName=getText(track.artist)
+        local releaseId=type(track.album)=="table" and mbid(track.album.mbid) or nil
+        local sourceURL=getText(track.sourceUrl)
+        if sourceURL=="" then sourceURL=getText(track.url) end
+        return {name=name,artist=artistName,album=getText(track.album),covers=getCovers(track),playing=live==true,releaseId=releaseId,sourceURL=sourceURL}
+    end
+    local function normalizeTrack(data)
+        if type(data)~="table" or data.error then return nil,false end
+        local tracks=data.recentTracks
+        if type(tracks)~="table" and type(data.recenttracks)=="table" then
+            tracks=data.recenttracks.track
+        end
+        if type(tracks)~="table" and type(data.track)=="table" then
+            tracks=data.track
+        end
+        if type(tracks)~="table" then return nil,false end
+        if tracks.name~=nil or tracks.song~=nil then tracks={tracks} end
+        local latest
+        for _, raw in ipairs(tracks) do
+            local candidate=normalizeOne(raw)
+            if candidate then
+                latest=latest or candidate
+                if candidate.playing then return candidate,true end
+            end
+        end
+        if latest then return latest,true end
+        return nil,next(tracks)==nil
+    end
+    local function matchMusicText(value)
+        return keyText(value):gsub("[^%w%s]"," "):gsub("%s+"," "):match("^%s*(.-)%s*$")
+    end
+    local function musicResultMatches(value,expected)
+        return matchMusicText(value)==matchMusicText(expected)
+    end
+    local function resolveLyricsRecord(data,track)
+        if type(data)~="table" then return nil end
+        -- Exact artist/title matching avoids lyrics for a different remix or cover.
+        for _,entry in ipairs(data) do
+            if type(entry)=="table" and musicResultMatches(entry.trackName,track.name)
+                and musicResultMatches(entry.artistName,track.artist) then
+                if entry.instrumental==true then return {instrumental=true} end
+                local lyrics=entry.plainLyrics
+                if type(lyrics)~="string" or lyrics=="" then
+                    lyrics=entry.syncedLyrics
+                    if type(lyrics)=="string" then
+                        lyrics=lyrics:gsub("%[%d+:%d+%.?%d*%]","")
+                    end
+                end
+                if type(lyrics)=="string" and lyrics~="" then
+                    lyrics=lyrics:gsub("\r\n","\n"):gsub("\r","\n")
+                    if #lyrics>18000 then lyrics=lyrics:sub(1,18000).."\n…" end
+                    return {text=lyrics}
+                end
+            end
+        end
+        return nil
+    end
+    local function findGeniusSong(track)
+        -- Unofficial public search metadata endpoint. It can be blocked or changed;
+        -- failure falls back to a normal search URL. Never scrape lyric text from Genius.
+        local query=HttpService:UrlEncode(track.artist.." "..track.name)
+        local fallback="https://genius.com/search?q="..query
+        local data=jsonLookup("genius","https://genius.com/api/search/multi?q="..query,10)
+        local sections=data and data.response and data.response.sections
+        if type(sections)=="table" then
+            for _,section in ipairs(sections) do
+                if type(section)=="table" and type(section.hits)=="table" then
+                    for _,hit in ipairs(section.hits) do
+                        local result=type(hit)=="table" and hit.result or nil
+                        if type(result)=="table" and
+                            (hit.type=="song" or result._type=="song" or section.type=="song") then
+                            local primary=type(result.primary_artist)=="table" and result.primary_artist.name or ""
+                            if musicResultMatches(result.title,track.name)
+                                and musicResultMatches(primary,track.artist) then
+                                local url=type(result.url)=="string" and result.url or nil
+                                if url and url:match("^https://genius%.com/[%w%-%_]+") then
+                                    local state=tostring(result.lyrics_state or "")
+                                    return url,state
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return fallback,""
+    end
+    local function findSoundCloudLink(track)
+        local query=HttpService:UrlEncode(track.artist.." "..track.name)
+        local fallback="https://soundcloud.com/search/sounds?q="..query
+        -- SoundCloud's public oEmbed confirms a known URL, but generic catalog search
+        -- requires authenticated API access. Do not invent a matching track URL.
+        local url=track.sourceURL
+        if type(url)=="string" and url:match("^https://soundcloud%.com/[%w_%-]+/[%w_%-]+/?$") then
+            local data=jsonLookup("soundcloudLyrics","https://soundcloud.com/oembed?format=json&url="..HttpService:UrlEncode(url),5)
+            if type(data)=="table" and type(data.title)=="string" then
+                return url,true
+            end
+        end
+        return fallback,false
+    end
+    updateLyrics=function(track,token)
+        if not lyricsEnabled or not enabled or not track or not track.playing
+            or type(track.artist)~="string" or track.artist=="" then
+            resetLyrics("No playing song to look up")
+            UI:LayoutMusic()
+            return
+        end
+        local key=matchMusicText(track.artist).."\n"..matchMusicText(track.name)
+        if lyricsKey==key then return end
+        resetLyrics("Searching lyrics…")
+        lyricsKey=key
+        lyricsTrack=track
+        lyricsSoundCloudURL="https://soundcloud.com/search/sounds?q="..HttpService:UrlEncode(track.artist.." "..track.name)
+        lyricsGeniusURL="https://genius.com/search?q="..HttpService:UrlEncode(track.artist.." "..track.name)
+        local cached=lyricsCache[key]
+        if cached and cached.expires>os.clock() then
+            lyricsGeniusURL=cached.genius
+            lyricsSoundCloudURL=cached.soundcloud
+            paintLyricsState(cached.message,cached.text)
+            return
+        end
+        local revision=lyricsRevision
+        lyricsWorker=task.defer(function()
+            if os.clock()<lyricsNextRequestAt then
+                task.wait(math.min(2,lyricsNextRequestAt-os.clock()))
+            end
+            if dead or not lyricsEnabled or lyricsRevision~=revision or generation~=token then return end
+            lyricsNextRequestAt=os.clock()+2
+            local textValue=nil
+            local message="No matching lyrics found"
+            local geniusUrl=lyricsGeniusURL
+            local soundcloudUrl=lyricsSoundCloudURL
+            local geniusState=""
+            local ok,err=pcall(function()
+                local uri="https://lrclib.net/api/search?track_name="..HttpService:UrlEncode(track.name)
+                    .."&artist_name="..HttpService:UrlEncode(track.artist)
+                local body=getBody(uri,nil,512*1024)
+                if body then
+                    local decoded=HttpService:JSONDecode(body)
+                    local chosen=resolveLyricsRecord(decoded,track)
+                    if chosen and chosen.instrumental then message="Instrumental — no lyrics"
+                    elseif chosen and chosen.text then
+                        textValue=chosen.text
+                        message="Lyrics via LRCLIB · scroll to read"
+                    end
+                else
+                    message="Lyrics service unavailable"
+                end
+                if lyricsRevision~=revision or dead or not lyricsEnabled then return end
+                geniusUrl,geniusState=findGeniusSong(track)
+                if lyricsRevision~=revision or dead or not lyricsEnabled then return end
+                soundcloudUrl=findSoundCloudLink(track)
+                if geniusState=="complete" then
+                    if not textValue then
+                        message="Available on Genius · use GENIUS link"
+                    else
+                        message=message.." · Genius match"
+                    end
+                end
+            end)
+            if not ok then
+                warn("[FEMUTILITY music lyrics] "..tostring(err))
+                if not textValue then message="Lyrics lookup unavailable" end
+            end
+            if dead or not lyricsEnabled or lyricsRevision~=revision or generation~=token then return end
+            lyricsGeniusURL=geniusUrl
+            lyricsSoundCloudURL=soundcloudUrl
+            paintLyricsState(message,textValue)
+            if lyricsCacheCount>=24 then table.clear(lyricsCache); lyricsCacheCount=0 end
+            if not lyricsCache[key] then lyricsCacheCount+=1 end
+            lyricsCache[key]={text=textValue,message=message,genius=geniusUrl,soundcloud=soundcloudUrl,
+                expires=os.clock()+(textValue and 1800 or 120)}
+            lyricsWorker=nil
+        end)
+    end
+    -- SoundCloud's oEmbed endpoint can resolve the public profile without credentials.
+    -- Its numeric user ID is required by SoundCloud's opt-in RSS feed. This is NOT a
+    -- listening-history endpoint. If the user has no RSS track, report that explicitly.
+    local function soundcloudUserId(profile)
+        local html=type(profile)=="table" and profile.html or ""
+        if type(html)~="string" or #html>65536 then return nil end
+        local id=html:match("[Uu][Ss][Ee][Rr][Ss]%%2[Ff](%d+)")
+            or html:match("[Uu][Ss][Ee][Rr][Ss]/(%d+)")
+            or html:match("soundcloud%%3[Aa]users%%3[Aa](%d+)")
+            or html:match("soundcloud:users:(%d+)")
+        if id and #id<=18 then return id end
+        return nil
+    end
+    local function xmlText(raw)
+        if type(raw)~="string" then return "" end
+        raw=raw:gsub("^%s*<!%[CDATA%[", ""):gsub("%]%]>%s*$", "")
+        raw=raw:gsub("<[^>]*>", "")
+        local symbols={amp="&",quot='"',apos="'",lt="<",gt=">"}
+        raw=raw:gsub("&([a-zA-Z]+);",function(name) return symbols[name] or "&"..name..";" end)
+        raw=raw:gsub("&#(%d+);",function(value)
+            local n=tonumber(value)
+            if n and n>0 and n<=1114111 and (n<55296 or n>57343) then
+                local ok,result=pcall(utf8.char,n)
+                if ok then return result end
+            end
+            return ""
+        end)
+        raw=raw:gsub("&#[xX]([%da-fA-F]+);",function(value)
+            local n=tonumber(value,16)
+            if n and n>0 and n<=1114111 and (n<55296 or n>57343) then
+                local ok,result=pcall(utf8.char,n)
+                if ok then return result end
+            end
+            return ""
+        end)
+        return (raw:match("^%s*(.-)%s*$") or ""):sub(1,512)
+    end
+    local function rssField(item,tag)
+        local escaped=tag:gsub("([%%%^%$%(%)%.%[%]%*%+%-%?])","%%%1")
+        local value=item:match("<"..escaped.."[^>]*>(.-)</"..escaped..">")
+        return xmlText(value)
+    end
+    local function soundcloudPublishedTrack(xml,handle,profile)
+        if type(xml)~="string" or #xml>1024*1024 then return nil end
+        local item=xml:match("<item[^>]*>(.-)</item>")
+        if not item then return nil end
+        local trackName=rssField(item,"title")
+        local sourceURL=rssField(item,"link")
+        if sourceURL=="" then sourceURL=rssField(item,"guid") end
+        if trackName=="" or #sourceURL>2048
+            or not sourceURL:match("^https://soundcloud%.com/[%w_%-]+/[%w_%-]+") then return nil end
+        local author=rssField(item,"itunes:author")
+        if author=="" then author=rssField(item,"dc:creator") end
+        if author=="" then author=type(profile)=="table" and tostring(profile.author_name or "") or handle end
+        local credited,titlePart=trackName:match("^([^%-]+)%s+%-%s+(.+)$")
+        if credited and titlePart and credited~="" and titlePart~="" then
+            author=credited
+            trackName=titlePart
+        end
+        local art=item:match("<itunes:image[^>]-href=[\"']([^\"']+)")
+            or item:match("<media:thumbnail[^>]-url=[\"']([^\"']+)")
+        if not art and type(profile)=="table" then art=profile.thumbnail_url end
+        local covers={}
+        if type(art)=="string" and art~="" then covers[1]=xmlText(art) end
+        return {name=trackName,artist=author,album="",covers=covers,releaseId=nil,
+            playing=true,sourceURL=sourceURL,sourceKind="soundcloud_publication"}
+    end
+    local function soundcloudSelectedTrack(url)
+        -- Manual URL override provides an exact track for lyrics, not proof it is playing.
+        if not url:match("^https://soundcloud%.com/[%w_%-]+/[%w_%-]+/?$") then return nil end
+        local endpoint="https://soundcloud.com/oembed?format=json&url="..HttpService:UrlEncode(url)
+        local body=getBody(endpoint,nil,256*1024)
+        if not body then return nil end
+        local decoded=HttpService:JSONDecode(body)
+        if type(decoded)~="table" or type(decoded.title)~="string" then return nil end
+        local name=decoded.title:sub(1,256)
+        local author=type(decoded.author_name)=="string" and decoded.author_name or ""
+        local bySuffix=" by "..author
+        if author~="" and name:sub(-#bySuffix)==bySuffix then
+            name=name:sub(1,#name-#bySuffix)
+        end
+        local covers={}
+        if type(decoded.thumbnail_url)=="string" then covers[1]=decoded.thumbnail_url end
+        return {name=name,artist=author,album="",covers=covers,releaseId=nil,
+            playing=true,sourceURL=url,sourceKind="soundcloud_selected"}
+    end
+    local function refreshSoundCloud(token)
+        local now=os.clock()
+        if now<soundcloudNextRequest then return math.max(1,soundcloudNextRequest-now) end
+        soundcloudNextRequest=now+45
+        local track, state
+        if soundcloudTrackURL~="" then
+            local ok,value=pcall(soundcloudSelectedTrack,soundcloudTrackURL)
+            if ok then track=value end
+            state="Couldn't load the selected SoundCloud track"
+        else
+            local profile=soundcloudProfile
+            if not profile or profile.handle~=soundcloudUsername or profile.expires<now then
+                local url="https://soundcloud.com/"..soundcloudUsername
+                local endpoint="https://soundcloud.com/oembed?format=json&url="..HttpService:UrlEncode(url)
+                local body=getBody(endpoint,nil,256*1024)
+                local decoded
+                if body then
+                    local ok,result=pcall(HttpService.JSONDecode,HttpService,body)
+                    if ok then decoded=result end
+                end
+                local id=soundcloudUserId(decoded)
+                if not id then
+                    -- Public page fallback; HTML hydration is not a stable API.
+                    local page=getBody(url,nil,2*1024*1024)
+                    if page then
+                        id=page:match("soundcloud:users:(%d+)")
+                            or page:match("soundcloud%%3[Aa]users%%3[Aa](%d+)")
+                        if id and #id>18 then id=nil end
+                    end
+                end
+                if id then
+                    profile={handle=soundcloudUsername,id=id,metadata=decoded,expires=os.clock()+600}
+                    soundcloudProfile=profile
+                else
+                    profile=nil
+                    state="Unable to resolve public profile / RSS user ID"
+                end
+            end
+            if profile then
+                local rssURL="https://feeds.soundcloud.com/users/soundcloud:users:"..profile.id.."/sounds.rss"
+                local body=getBody(rssURL,nil,1024*1024)
+                if body then track=soundcloudPublishedTrack(body,soundcloudUsername,profile.metadata) end
+                state=body and "No tracks available in this profile's public RSS feed"
+                    or "Public SoundCloud RSS unavailable"
+            end
+        end
+        if not active(token) then return 120 end
+        if not track then
+            heading.Text="SoundCloud · public tracks"
+            showEmpty("UNAVAILABLE","No track found",state or "No public track")
+            return 60
+        end
+        heading.Text=track.sourceKind=="soundcloud_selected" and "SoundCloud · selected track" or "SoundCloud · latest upload"
+        setText(title,track.name)
+        setText(artist,track.artist~="" and track.artist or "Unknown artist")
+        setPlaying(true) -- Card visibility only; no claim that the user is listening.
+        lastTrack=track
+        updateArt(track,token)
+        if lyricsEnabled then updateLyrics(track,token)
+        elseif lyricsKey then resetLyrics("Lyrics overlay disabled") end
+        return 45
+    end
+    local function refresh(token)
+        if musicSource=="SoundCloud" then return refreshSoundCloud(token) end
+        heading.Text="Now playing"
+        local encoded=HttpService:UrlEncode(username)
+        local attempted=false
+        local manual=manualRefresh
+        manualRefresh=false
+        local now=os.clock()
+        if not manual and lastSuccess==1 and now<nextRequest[1] then
+            return math.max(1,nextRequest[1]-now)
+        end
+        for i,source in ipairs(providers) do
+            if os.clock()>=nextRequest[i] then
+                attempted=true
+                nextRequest[i]=os.clock()+source.Interval
+                local ok,data=pcall(function()
+                    local body=game:HttpGet(source.Base..encoded..source.Suffix,true)
+                    if type(body)~="string" or #body>512*1024 then return nil end
+                    return HttpService:JSONDecode(body)
+                end)
+                if not active(token) then return 120 end
+                local track,valid
+                if ok then track,valid=normalizeTrack(data) end
+                if valid then
+                    lastSuccess=i
+                    if not track then
+                        showEmpty("IDLE","Nothing played yet","")
+                    else
+                        setText(title,track.name)
+                        setText(artist,track.artist~="" and track.artist or "Unknown artist")
+                        setPlaying(track.playing)
+                        lastTrack=track
+                        updateArt(track,token)
+                        if lyricsEnabled and track.playing then
+                            updateLyrics(track,token)
+                        elseif lyricsKey then
+                            resetLyrics("Nothing currently playing")
+                        end
+                    end
+                    local nextDue=nextRequest[i]
+                    if i~=1 then nextDue=math.min(nextDue,nextRequest[1]) end
+                    return math.max(1,nextDue-os.clock())
+                end
+                if lastSuccess==i then lastSuccess=nil end
+                nextRequest[i]=math.max(nextRequest[i],os.clock()+120)
+            end
+        end
+        local waitFor=math.max(1,math.min(nextRequest[1],nextRequest[2])-os.clock())
+        if attempted then
+            showEmpty("UNAVAILABLE","Unable to refresh","Retry in "..math.ceil(waitFor).."s")
+        elseif manual then
+            UI:Notify("Music","Next refresh in "..math.ceil(waitFor).."s",3)
+        end
+        return waitFor
+    end
+    function UI:SyncMusic()
+        if dead then return end
+        self:LayoutMusic()
+        if not enabled or not self.Gui.Enabled or not self.Gui.Parent then
+            stop()
+            if not enabled then
+                playing=false
+                removeArt()
+                self:LayoutMusic()
+            end
+            return
+        end
+        if not hasMusicIdentity() then
+            stop()
+            heading.Text=musicSource=="SoundCloud" and "SoundCloud · public tracks" or "Now playing"
+            showEmpty("NOT LINKED","No music source",musicSource=="SoundCloud"
+                and "Enter SoundCloud username or track URL" or "Enter Last.fm username")
+            return
+        end
+        if worker then return end
+        local token=generation
+        worker=task.defer(function()
+            while active(token) do
+                local safe, delay = pcall(refresh,token)
+                if not active(token) then break end
+                if not safe then
+                    showEmpty("UNAVAILABLE","Unable to refresh","")
+                end
+                task.wait(safe and type(delay)=="number" and math.max(1,delay) or 120)
+            end
+            if generation==token then worker=nil end
+        end)
+    end
+    function UI:DisposeMusic()
+        if dead then return end
+        dead=true
+        table.clear(metadataCache)
+        table.clear(metadataPending)
+        table.clear(lyricsCache)
+        resetLyrics("Music unloaded")
+        stopDrag()
+        stop()
+        removeArt()
+        username=""
+        soundcloudUsername=""
+        soundcloudTrackURL=""
+        soundcloudProfile=nil
+        syncBottomLine(false)
+        card:Destroy()
+        lyricsCard:Destroy()
+        self.MusicCard=nil
+    end
+    local function restartMusic()
+        stop()
+        resetLyrics("Loading track information")
+        removeArt()
+        lastTrack=nil
+        lastSuccess=nil
+        nextRequest[1],nextRequest[2]=0,0
+        soundcloudNextRequest=0
+        manualRefresh=true
+        setPlaying(false)
+        UI:SyncMusic()
+    end
+    local sourceControl=music:AddDropdown({Name="Music source",Flag="MusicSource",
+        Values={"Last.fm","SoundCloud"},Default="Last.fm",Callback=function(value)
+            if value==musicSource then return end
+            musicSource=value
+            restartMusic()
+        end})
+    music:AddInput({Name="Last.fm username",Placeholder="Your Last.fm username",MaxLength=64,Flag="MusicUsername",Callback=function(value)
+        local nextUser=value:match("^%s*(.-)%s*$") or ""
+        if nextUser~="" and not nextUser:match("^[%w_%-]+$") then
+            UI:Notify("Music","Invalid Last.fm username",4)
+            nextUser=""
+        end
+        if nextUser==username then return end
+        username=nextUser
+        if musicSource=="Last.fm" then restartMusic() end
+    end})
+    music:AddInput({Name="SoundCloud username",Placeholder="Public profile handle",MaxLength=64,
+        Flag="MusicSoundCloudUsername",Callback=function(value)
+            local nextUser=(value:match("^%s*(.-)%s*$") or ""):lower()
+            if nextUser~="" and not nextUser:match("^[%w_%-]+$") then
+                UI:Notify("Music","Use a SoundCloud profile handle, not a full URL",4)
+                nextUser=""
+            end
+            if nextUser==soundcloudUsername then return end
+            soundcloudUsername=nextUser
+            soundcloudProfile=nil
+            if musicSource=="SoundCloud" then restartMusic() end
+        end})
+    music:AddInput({Name="SoundCloud track URL (optional)",Placeholder="https://soundcloud.com/user/track",
+        MaxLength=256,Flag="MusicSoundCloudTrackURL",Callback=function(value)
+            local nextURL=value:match("^%s*(.-)%s*$") or ""
+            nextURL=nextURL:gsub("%?.*$",""):gsub("#.*$",""):gsub("/$","")
+            if nextURL~="" and not nextURL:match("^https://soundcloud%.com/[%w_%-]+/[%w_%-]+$") then
+                UI:Notify("Music","Use a public SoundCloud song URL",4)
+                nextURL=""
+            end
+            if nextURL==soundcloudTrackURL then return end
+            soundcloudTrackURL=nextURL
+            if musicSource=="SoundCloud" then restartMusic() end
+        end})
+    music:AddLabel("SoundCloud username shows latest public RSS upload, not live listening. Track URL overrides RSS.")
+    music:AddButton({Name="Refresh music",Callback=function()
+        if not hasMusicIdentity() or not enabled then return end
+        local due=musicSource=="SoundCloud" and soundcloudNextRequest
+            or math.min(nextRequest[1],nextRequest[2])
+        local waitFor=due-os.clock()
+        if waitFor>0 then
+            UI:Notify("Music","Next refresh in "..math.ceil(waitFor).."s",3)
+            return
+        end
+        manualRefresh=true
+        stop(); UI:SyncMusic()
+    end})
+    music:AddButton({Name="Disconnect music",Callback=function()
+        if musicSource=="SoundCloud" then
+            soundcloudUsername=""
+            soundcloudTrackURL=""
+            soundcloudProfile=nil
+            UI:SetFlag("MusicSoundCloudUsername","",true)
+            UI:SetFlag("MusicSoundCloudTrackURL","",true)
+        else
+            username=""
+            UI:SetFlag("MusicUsername","",true)
+        end
+        restartMusic()
+    end})
+    local musicToggle = music:AddToggle({Name="Music miniplayer",Flag="MusicEnabled",Default=false,Callback=function(value)
+        enabled=value == true
+        if not enabled then resetLyrics("Music miniplayer disabled") end
+        UI:SyncMusic()
+    end})
+    local lyricsToggle = music:AddToggle({Name="Lyrics overlay",Flag="MusicLyricsEnabled",Default=false,Callback=function(value)
+        lyricsEnabled=value==true
+        lyricsMiniButton.TextColor3=lyricsEnabled and UI.Accent or Theme.Muted
+        if lyricsEnabled and lastTrack and lastTrack.playing then
+            updateLyrics(lastTrack,generation)
+        elseif not lyricsEnabled then
+            resetLyrics("Lyrics overlay disabled")
+        end
+        UI:LayoutMusic()
+    end})
+    lyricsEnabled=lyricsToggle:Get()==true
+    enabled=musicToggle:Get()==true
+    musicSource=sourceControl:Get()
+    UI:SyncMusic()
+end
 
 do
     local configs=Settings:CreateSection("Configs","Left")
