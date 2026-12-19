@@ -3505,12 +3505,24 @@ function Library:CreateWindow(options)
         local white = Color3.new(1, 1, 1)
         local accent = self.Accent or Theme.Accent
         local bright = accent:Lerp(white, 0.68)
+        local players = game:GetService("Players")
+        local localPlayer = players.LocalPlayer
         local logo = New("ImageLabel", vignette, {
             AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 0),
             Size = UDim2.fromOffset(112, 112), BackgroundTransparency = 1,
             BorderSizePixel = 0, ScaleType = Enum.ScaleType.Fit,
-            Image = TabIcons.Get("menu_logo") or "", ZIndex = 3
+            Image = localPlayer and ("rbxthumb://type=AvatarHeadShot&id=" .. localPlayer.UserId .. "&w=150&h=150") or "",
+            ZIndex = 3
         })
+        if localPlayer then
+            task.spawn(function()
+                local thumbnailOk, thumbnail = pcall(players.GetUserThumbnailAsync, players,
+                    localPlayer.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+                if thumbnailOk and type(thumbnail) == "string" and logo.Parent then
+                    logo.Image = thumbnail
+                end
+            end)
+        end
         Round(logo, 12)
 
         local heading = Text(vignette, "colgate", 24, white, Enum.FontWeight.SemiBold)
