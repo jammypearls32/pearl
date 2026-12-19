@@ -8255,6 +8255,17 @@ do
     if available then refresh() else configs:AddLabel("Local filesystem unavailable") end
 end
 
+StartupStage("Building quick overlay")
+local overlaySource = game:HttpGet(
+    "https://raw.githubusercontent.com/muhammedeurdkeem-stack/femutility/main/overlay.luau", true)
+assert(type(overlaySource) == "string" and #overlaySource > 0, "Empty overlay.luau source")
+local overlayChunk, overlayCompileError = loadstring(overlaySource)
+assert(overlayChunk, "overlay.luau failed to compile: " .. tostring(overlayCompileError))
+local overlayModule = overlayChunk()
+assert(type(overlayModule) == "table" and type(overlayModule.Create) == "function",
+    "Invalid overlay.luau module")
+UI.QuickOverlay = overlayModule.Create(UI)
+
 -- Start only after all UI controls and cleanup hooks have been installed.
 StartupStage("Finalizing menu")
 SyncESPControls()
